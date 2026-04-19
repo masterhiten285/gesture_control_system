@@ -1,0 +1,13 @@
+# Python
+__pycache__/
+*.pyc
+
+# Virtual environments
+environments/
+
+# Models (optional)
+models/
+
+# OS junk
+.DS_Store
+Thumbs.db
