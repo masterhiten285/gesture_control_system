@@ -14,52 +14,54 @@ import pickle
 HOST = '127.0.0.1'
 PORT = 5000
 
-CANVAS_SIZE          = 224
-BUFFER_MAXLEN        = 10
-BUFFER_MIN           = 6
-CONFIDENCE_MIN       = 0.60
+CANVAS_SIZE        = 224
+CONFIDENCE_MIN     = 0.60
 
-# Cursor
-CURSOR_SENSITIVITY   = 1
-CURSOR_DEADZONE      = 1
-CURSOR_WARMUP_FRAMES = 3
+# ---- HOLD SYSTEM (core new logic) ----
+# Gesture must be detected consecutively for this many frames to ACTIVATE
+# At ~30fps, 24 frames = ~0.8 seconds
+HOLD_FRAMES_REQUIRED = 24
 
-# Scroll
-SCROLL_THRESHOLD     = 5
-SCROLL_SPEED         = 0.8
+# ---- CURSOR ----
+CURSOR_SENSITIVITY = 2.5
+CURSOR_DEADZONE    = 2
+CURSOR_WARMUP      = 3     # frames to skip after cursor activates
 
-# Hand loss
+# ---- SCROLL ----
+SCROLL_THRESHOLD   = 5
+SCROLL_SPEED       = 0.8
 
-HAND_TIMEOUT         = 0.4
+# ---- HAND LOSS ----
+HAND_TIMEOUT       = 0.4
 
-# PiP camera window (bottom-right corner)
-PIP_W    = 320          # width of camera preview box
-PIP_H    = 240          # height of camera preview box
-PIP_PAD  = 20           # padding from screen edge
+# ---- PiP WINDOW ----
+PIP_W   = 320
+PIP_H   = 240
+PIP_PAD = 20
 
 class_names = ['fist', 'ok', 'one', 'palm', 'three', 'two']
 
 # ==============================
-# PYAUTOGUI SETUP
+# PYAUTOGUI
 # ==============================
 pyautogui.FAILSAFE = False
 pyautogui.PAUSE    = 0
 screen_w, screen_h = pyautogui.size()
 
 # ==============================
-# SOCKET SETUP
+# SOCKET
 # ==============================
 client = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 client.connect((HOST, PORT))
 client.settimeout(2.0)
 
 # ==============================
-# MEDIAPIPE SETUP
+# MEDIAPIPE
 # ==============================
 cap = cv2.VideoCapture(0)
 
 mpHands = mp.solutions.hands
-hands = mpHands.Hands(
+hands   = mpHands.Hands(
     max_num_hands=1,
     min_detection_confidence=0.6,
     min_tracking_confidence=0.5
@@ -67,48 +69,30 @@ hands = mpHands.Hands(
 mpDraw = mp.solutions.drawing_utils
 
 # ==============================
-# KALMAN FILTER SETUP
-# Smooths cursor movement by predicting position
-# and rejecting noisy outlier readings
+# KALMAN FILTER
 # ==============================
 class KalmanCursor:
     def __init__(self):
         self.kf = cv2.KalmanFilter(4, 2)
-
-        # State: [x, y, vx, vy]
         self.kf.measurementMatrix = np.array([
-            [1, 0, 0, 0],
-            [0, 1, 0, 0]
+            [1,0,0,0],[0,1,0,0]
         ], np.float32)
-
         self.kf.transitionMatrix = np.array([
-            [1, 0, 1, 0],
-            [0, 1, 0, 1],
-            [0, 0, 1, 0],
-            [0, 0, 0, 1]
+            [1,0,1,0],[0,1,0,1],[0,0,1,0],[0,0,0,1]
         ], np.float32)
-
-        # Process noise — higher = trusts measurements more (more responsive)
-        self.kf.processNoiseCov = np.eye(4, dtype=np.float32) * 0.03
-
-        # Measurement noise — higher = smoother but more lag
+        self.kf.processNoiseCov     = np.eye(4, dtype=np.float32) * 0.03
         self.kf.measurementNoiseCov = np.eye(2, dtype=np.float32) * 0.5
-
         self.initialized = False
 
     def update(self, x, y):
-        measurement = np.array([[np.float32(x)], [np.float32(y)]])
-
+        m = np.array([[np.float32(x)],[np.float32(y)]])
         if not self.initialized:
-            # Seed the filter with first real measurement
-            self.kf.statePre = np.array([[x], [y], [0], [0]], np.float32)
-            self.kf.statePost = np.array([[x], [y], [0], [0]], np.float32)
-            self.initialized = True
-
-        self.kf.correct(measurement)
-        predicted = self.kf.predict()
-        # predicted shape is (4, 1) — must use [0][0] and [1][0]
-        return float(predicted[0][0]), float(predicted[1][0])
+            self.kf.statePre  = np.array([[x],[y],[0],[0]], np.float32)
+            self.kf.statePost = np.array([[x],[y],[0],[0]], np.float32)
+            self.initialized  = True
+        self.kf.correct(m)
+        p = self.kf.predict()
+        return float(p[0][0]), float(p[1][0])
 
     def reset(self):
         self.initialized = False
@@ -116,58 +100,128 @@ class KalmanCursor:
 kalman = KalmanCursor()
 
 # ==============================
+# HOLD GESTURE SYSTEM
+# ==============================
+# This is the core of v6.
+#
+# How it works:
+#   - Every frame the model outputs a raw gesture label
+#   - We count how many CONSECUTIVE frames that same label appears
+#   - Only when count >= HOLD_FRAMES_REQUIRED does it ACTIVATE
+#   - The moment the label changes even by 1 frame:
+#       → active_gesture is cleared instantly
+#       → cursor freezes instantly
+#       → counter resets to 0
+#       → user must hold new gesture again from scratch
+#
+# This means:
+#   - Transition frames (hand mid-change) break the streak → nothing happens
+#   - Accidental single-frame misdetections → ignored completely
+#   - Deliberate held gesture → activates reliably after 0.8s
+
+class HoldGestureSystem:
+    def __init__(self):
+        self.candidate        = None   # gesture being accumulated
+        self.consecutive      = 0      # how many frames in a row
+        self.active_gesture   = None   # currently ACTIVATED gesture
+        self.action_done      = False  # for one-shot actions (click etc)
+
+    def update(self, raw_gesture):
+        """
+        Feed one frame's raw gesture label.
+        Returns the currently active gesture or None.
+        """
+
+        if raw_gesture == self.candidate:
+            # Same gesture as last frame — increment streak
+            self.consecutive += 1
+        else:
+            # Gesture changed — INSTANT freeze
+            # Reset everything, start accumulating new gesture
+            self.candidate      = raw_gesture
+            self.consecutive    = 1
+            self.active_gesture = None   # cursor freezes here
+            self.action_done    = False
+
+        # Check if streak is long enough to activate
+        if self.consecutive >= HOLD_FRAMES_REQUIRED:
+            if raw_gesture != self.active_gesture:
+                # Newly activated — reset action flag
+                self.active_gesture = raw_gesture
+                self.action_done    = False
+
+        return self.active_gesture
+
+    def reset(self):
+        self.candidate      = None
+        self.consecutive    = 0
+        self.active_gesture = None
+        self.action_done    = False
+
+hold_sys = HoldGestureSystem()
+
+# ==============================
 # STATE VARIABLES
 # ==============================
-prev_x, prev_y    = None, None
-re_entry_frames   = 0
+prev_x, prev_y  = None, None
+warmup_frames   = 0
 
-# Smoothed cursor position (screen coords)
-smooth_x, smooth_y = None, None
+hand_present    = False
+lost_time       = 0.0
 
-hand_present      = False
-lost_time         = 0.0
+prev_scroll_y   = None
 
-buffer            = deque(maxlen=BUFFER_MAXLEN)
-prev_gesture      = None
-action_done       = False
-
-prev_scroll_y     = None
+# Raw model buffer — lightweight, just for noise rejection
+# NOT for gesture activation (that's hold_sys's job)
+raw_buffer      = deque(maxlen=5)
 
 # ==============================
-# HELPER: receive exact N bytes
+# HELPER: recv exact N bytes
 # ==============================
 def recv_exact(sock, n):
     data = b''
     while len(data) < n:
-        packet = sock.recv(n - len(data))
-        if not packet:
-            raise ConnectionError("Socket closed by server")
-        data += packet
+        pkt = sock.recv(n - len(data))
+        if not pkt:
+            raise ConnectionError("Socket closed")
+        data += pkt
     return data
 
 # ==============================
-# HELPER: exponential acceleration
+# HELPER: draw hold progress bar
+# Shows user how long they've held current gesture
 # ==============================
-def get_accel(dx, dy):
-    speed = (abs(dx) + abs(dy)) / 2.0
-    if speed < 5:
-        return 1.0
-    elif speed < 15:
-        return 2.0
-    else:
-        return 3.5
+def draw_hold_bar(frame, gesture, count, active):
+    progress = min(count / HOLD_FRAMES_REQUIRED, 1.0)
+    bar_x, bar_y, bar_w, bar_h = 8, PIP_H - 28, PIP_W - 16, 10
+
+    # Background
+    cv2.rectangle(frame, (bar_x, bar_y),
+                  (bar_x + bar_w, bar_y + bar_h), (40, 40, 40), -1)
+
+    # Fill — green when active, yellow while accumulating
+    color = (0, 255, 80) if active else (0, 200, 255)
+    fill  = int(bar_w * progress)
+    cv2.rectangle(frame, (bar_x, bar_y),
+                  (bar_x + fill, bar_y + bar_h), color, -1)
+
+    # Label
+    label = f"{gesture or '---'}  {'ACTIVE' if active else f'{int(progress*100)}%'}"
+    cv2.putText(frame, label,
+                (bar_x, bar_y - 4),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.38,
+                (255, 255, 255), 1)
+
+    return frame
 
 # ==============================
-# WINDOW — normal window (not fullscreen)
-# We overlay a PiP on the actual desktop
+# WINDOW — PiP bottom-right
 # ==============================
 WINDOW_NAME = "Gesture Mouse AI"
 cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_NORMAL)
 cv2.resizeWindow(WINDOW_NAME, PIP_W, PIP_H)
-
-# Position window at bottom-right corner
 win_x = screen_w - PIP_W - PIP_PAD
-win_y = screen_h - PIP_H - PIP_PAD - 40   # 40px offset for taskbar
+win_y = screen_h - PIP_H - PIP_PAD - 40
 cv2.moveWindow(WINDOW_NAME, win_x, win_y)
 
 # ==============================
@@ -193,66 +247,57 @@ while True:
         for handLms in results.multi_hand_landmarks:
 
             # --------------------------------------------------
-            # Step 1: Extract landmarks
+            # Extract landmarks
             # --------------------------------------------------
             lmList = []
             for lm in handLms.landmark:
-                cx, cy = int(lm.x * w), int(lm.y * h)
-                lmList.append((cx, cy))
+                lmList.append((int(lm.x * w), int(lm.y * h)))
 
             # --------------------------------------------------
-            # Step 2: Bounding box normalization → canvas
+            # Bounding box normalization → canvas
             # --------------------------------------------------
-            x_list = [p[0] for p in lmList]
-            y_list = [p[1] for p in lmList]
-
-            xmin, xmax = min(x_list), max(x_list)
-            ymin, ymax = min(y_list), max(y_list)
-
+            xs = [p[0] for p in lmList]
+            ys = [p[1] for p in lmList]
+            xmin, xmax = min(xs), max(xs)
+            ymin, ymax = min(ys), max(ys)
             box_w = xmax - xmin
             box_h = ymax - ymin
 
             if box_w == 0 or box_h == 0:
                 continue
 
-            scale = 180 / max(box_w, box_h)
-
+            scale  = 180 / max(box_w, box_h)
             canvas = np.zeros((CANVAS_SIZE, CANVAS_SIZE, 3), dtype=np.uint8)
 
-            for connection in mpHands.HAND_CONNECTIONS:
-                p1 = lmList[connection[0]]
-                p2 = lmList[connection[1]]
-
-                x1_c = int((p1[0] - xmin) * scale + 20)
-                y1_c = int((p1[1] - ymin) * scale + 20)
-                x2_c = int((p2[0] - xmin) * scale + 20)
-                y2_c = int((p2[1] - ymin) * scale + 20)
-
-                cv2.line(canvas, (x1_c, y1_c), (x2_c, y2_c), (255, 255, 255), 2)
+            for conn in mpHands.HAND_CONNECTIONS:
+                p1 = lmList[conn[0]]
+                p2 = lmList[conn[1]]
+                x1c = int((p1[0]-xmin)*scale+20)
+                y1c = int((p1[1]-ymin)*scale+20)
+                x2c = int((p2[0]-xmin)*scale+20)
+                y2c = int((p2[1]-ymin)*scale+20)
+                cv2.line(canvas,(x1c,y1c),(x2c,y2c),(255,255,255),2)
 
             for p in lmList:
-                xp = int((p[0] - xmin) * scale + 20)
-                yp = int((p[1] - ymin) * scale + 20)
-                cv2.circle(canvas, (xp, yp), 3, (255, 255, 255), -1)
+                xp = int((p[0]-xmin)*scale+20)
+                yp = int((p[1]-ymin)*scale+20)
+                cv2.circle(canvas,(xp,yp),3,(255,255,255),-1)
 
             mpDraw.draw_landmarks(img, handLms, mpHands.HAND_CONNECTIONS)
 
             # --------------------------------------------------
-            # Step 3: Send to model server
+            # Send to model server
             # --------------------------------------------------
-            input_img = (canvas / 255.0).astype('float32')
+            input_img = (canvas/255.0).astype('float32')
             input_img = np.expand_dims(input_img, axis=0)
 
             try:
                 data = pickle.dumps(input_img)
                 client.sendall(struct.pack(">I", len(data)) + data)
-
                 packed_size = recv_exact(client, 4)
                 size        = struct.unpack(">I", packed_size)[0]
                 result_data = recv_exact(client, size)
-
                 class_id, confidence = pickle.loads(result_data)
-
             except Exception as e:
                 print(f"[Socket Error] {e}")
                 break
@@ -261,142 +306,145 @@ while True:
                 continue
 
             # --------------------------------------------------
-            # Step 4: Gesture smoothing
+            # Minimal raw buffer — just smooths single-frame spikes
+            # Does NOT control activation (hold_sys does that)
             # --------------------------------------------------
-            buffer.append(class_id)
+            raw_buffer.append(class_id)
+            raw_gesture = class_names[max(set(raw_buffer),
+                                         key=raw_buffer.count)]
 
-            if len(buffer) < BUFFER_MIN:
-                continue
-
-            gesture = class_names[max(set(buffer), key=buffer.count)]
-
-            if gesture != prev_gesture:
-                action_done = False
+            # --------------------------------------------------
+            # HOLD SYSTEM — the core of v6
+            # Feed raw gesture every frame
+            # Returns activated gesture or None
+            # --------------------------------------------------
+            gesture = hold_sys.update(raw_gesture)
 
             # ==================================================
             # GESTURE ACTIONS
+            # Only runs if gesture is not None (i.e. activated)
             # ==================================================
 
-            # ---- ONE FINGER → Move cursor ----
+            # ---- ONE → Cursor movement ----
             if gesture == "one":
 
-                # Wrist (landmark 0) — most stable point on hand
-                x1, y1 = lmList[0]
+                x1, y1 = lmList[0]   # wrist — stable anchor
 
-                # Anchor on first frame after re-entry
                 if prev_x is None or prev_y is None:
-                    prev_x, prev_y  = x1, y1
-                    re_entry_frames = 0
+                    prev_x, prev_y = x1, y1
+                    warmup_frames  = 0
                     kalman.reset()
                     continue
 
-                # Skip warmup frames to avoid jump
-                re_entry_frames += 1
-                if re_entry_frames <= CURSOR_WARMUP_FRAMES:
+                # Warmup frames after activation — anchor but don't move
+                warmup_frames += 1
+                if warmup_frames <= CURSOR_WARMUP:
                     prev_x, prev_y = x1, y1
                     continue
 
                 dx = x1 - prev_x
                 dy = y1 - prev_y
 
-                # Deadzone
                 if abs(dx) < CURSOR_DEADZONE and abs(dy) < CURSOR_DEADZONE:
+                    prev_x, prev_y = x1, y1
                     continue
 
-                # Acceleration
-                accel  = get_accel(dx, dy)
+                # Speed-based acceleration
+                speed = (abs(dx) + abs(dy)) / 2.0
+                if speed < 5:
+                    accel = 1.0
+                elif speed < 15:
+                    accel = 2.0
+                else:
+                    accel = 3.5
+
                 move_x = dx * CURSOR_SENSITIVITY * accel
                 move_y = dy * CURSOR_SENSITIVITY * accel
 
                 curr_x, curr_y = pyautogui.position()
+                raw_x = max(0, min(screen_w-1, curr_x + move_x))
+                raw_y = max(0, min(screen_h-1, curr_y + move_y))
 
-                raw_x = max(0, min(screen_w - 1, curr_x + move_x))
-                raw_y = max(0, min(screen_h - 1, curr_y + move_y))
-
-                # ---- KALMAN FILTER ----
-                # Feed raw target into Kalman, get smoothed position
-                # This removes tremor and socket latency spikes
                 kx, ky = kalman.update(raw_x, raw_y)
-
-                kx = max(0, min(screen_w - 1, kx))
-                ky = max(0, min(screen_h - 1, ky))
+                kx = max(0, min(screen_w-1, kx))
+                ky = max(0, min(screen_h-1, ky))
 
                 pyautogui.moveTo(kx, ky)
-
                 prev_x, prev_y = x1, y1
 
-            # ---- TWO FINGERS → Left click ----
-            elif gesture == "two" and not action_done:
-                pyautogui.click()
-                action_done = True
+            else:
+                # Any gesture other than "one" — cursor freezes
+                # Reset position anchor so no jump when "one" resumes
+                prev_x, prev_y = None, None
+                warmup_frames  = 0
+                kalman.reset()
 
-            # ---- THREE FINGERS → Double click ----
-            elif gesture == "three" and not action_done:
+            # ---- TWO → Left click ----
+            if gesture == "two" and not hold_sys.action_done:
+                pyautogui.click()
+                hold_sys.action_done = True
+
+            # ---- THREE → Double click ----
+            elif gesture == "three" and not hold_sys.action_done:
                 pyautogui.doubleClick()
-                action_done = True
+                hold_sys.action_done = True
 
             # ---- OK → Right click ----
-            elif gesture == "ok" and not action_done:
+            elif gesture == "ok" and not hold_sys.action_done:
                 pyautogui.rightClick()
-                action_done = True
+                hold_sys.action_done = True
 
             # ---- PALM → Scroll ----
             elif gesture == "palm":
                 y_current = lmList[8][1]
-
-                if prev_gesture != "palm" or prev_scroll_y is None:
+                if prev_scroll_y is None:
                     prev_scroll_y = y_current
-
                 dy = y_current - prev_scroll_y
-
                 if abs(dy) > SCROLL_THRESHOLD:
                     pyautogui.scroll(-int(dy * SCROLL_SPEED))
-
                 prev_scroll_y = y_current
 
-            # ---- FIST → Idle ----
+            # ---- FIST / None → Everything frozen ----
 
-            prev_gesture = gesture
-
-            # --------------------------------------------------
-            # HUD overlay on PiP preview
-            # --------------------------------------------------
-            cv2.putText(img, f"{gesture} {confidence:.2f}",
+            # HUD — show raw detection + hold progress
+            cv2.putText(img,
+                        f"raw:{raw_gesture}  conf:{confidence:.2f}",
                         (8, 22),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.6,
-                        (0, 255, 0), 2)
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.5,
+                        (180, 180, 180), 1)
 
     else:
-        # --------------------------------------------------
         # Hand lost
-        # --------------------------------------------------
         if hand_present and (time.time() - lost_time > HAND_TIMEOUT):
+            hold_sys.reset()
+            kalman.reset()
             prev_x, prev_y  = None, None
-            re_entry_frames = 0
-            buffer.clear()
-            prev_gesture    = None
-            action_done     = False
+            warmup_frames   = 0
             prev_scroll_y   = None
             hand_present    = False
-            kalman.reset()
+            raw_buffer.clear()
 
-        cv2.putText(img, "No hand",
-                    (8, 22),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.6,
-                    (0, 0, 255), 2)
+        cv2.putText(img, "No hand detected",
+                    (8, 22), cv2.FONT_HERSHEY_SIMPLEX,
+                    0.55, (0, 0, 255), 1)
 
     # ==============================
-    # RESIZE + DISPLAY AS PiP
-    # Shrink full camera frame to PIP_W x PIP_H
+    # PiP DISPLAY
     # ==============================
     pip_frame = cv2.resize(img, (PIP_W, PIP_H))
 
-    # Thin border around PiP so it's visible on any background
-    cv2.rectangle(pip_frame, (0, 0), (PIP_W - 1, PIP_H - 1), (255, 255, 255), 1)
+    # Draw hold progress bar at bottom of PiP
+    pip_frame = draw_hold_bar(
+        pip_frame,
+        hold_sys.candidate,
+        hold_sys.consecutive,
+        hold_sys.active_gesture is not None
+    )
 
+    cv2.rectangle(pip_frame, (0,0), (PIP_W-1,PIP_H-1), (255,255,255), 1)
     cv2.imshow(WINDOW_NAME, pip_frame)
 
-    if cv2.waitKey(1) == 27:   # ESC to quit
+    if cv2.waitKey(1) == 27:
         break
 
 # ==============================
